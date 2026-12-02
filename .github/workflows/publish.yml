@@ -1,0 +1,140 @@
+name: Build and publish npm package
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  RUST_TOOLCHAIN: '1.97.1'
+
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            platform: darwin-arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            platform: darwin-x64
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            platform: linux-x64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            platform: linux-arm64
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            platform: win32-x64
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            platform: win32-arm64
+
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+          package-manager-cache: false
+      - name: Install musl toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          echo 'CC=musl-gcc' >> "$GITHUB_ENV"
+          echo 'RUSTFLAGS=-C target-feature=+crt-static -C linker=musl-gcc' >> "$GITHUB_ENV"
+      - name: Link the Windows C runtime statically
+        if: runner.os == 'Windows'
+        run: echo 'RUSTFLAGS=-C target-feature=+crt-static' >> "$GITHUB_ENV"
+      - name: Build and run the CLI
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          EXECUTABLE: ${{ runner.os == 'Windows' && 'pngmori.exe' || 'pngmori' }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
+          cargo +"$RUST_TOOLCHAIN" build --locked --release --target "$TARGET"
+          mkdir -p "native/$PLATFORM"
+          cp "target/$TARGET/release/$EXECUTABLE" "native/$PLATFORM/$EXECUTABLE"
+          node bin/pngmori.js --help
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: native-${{ matrix.platform }}
+          path: native/${{ matrix.platform }}/
+          if-no-files-found: error
+
+  pack:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify release version
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(node -p 'require("./package.json").version')"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: native-*
+          path: native
+      - name: Bundle corresponding source
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          git archive --prefix=pngmori-source/ HEAD | tar -x -C "$RUNNER_TEMP"
+          (
+            cd "$RUNNER_TEMP/pngmori-source"
+            mkdir -p .cargo
+            cargo +"$RUST_TOOLCHAIN" vendor --locked vendor > .cargo/config.toml
+            cargo +"$RUST_TOOLCHAIN" metadata --frozen --format-version 1 > /dev/null
+          )
+          tar -czf source.tar.gz -C "$RUNNER_TEMP" pngmori-source
+      - name: Pack and install the tarball
+        run: |
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-arm64 win32-x64; do
+            mv "native/native-$platform" "native/$platform"
+            chmod +x "native/$platform/"*
+          done
+          tarball=$(npm pack)
+          npm install --global --prefix "$RUNNER_TEMP/pngmori-test" --ignore-scripts "./$tarball"
+          "$RUNNER_TEMP/pngmori-test/bin/pngmori" --help
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: npm-package
+          path: pngmori-*.tgz
+          if-no-files-found: error
+
+  publish:
+    needs: pack
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: npm-package
+      - name: Publish with npm Trusted Publishing
+        run: npm publish "./pngmori-${GITHUB_REF_NAME#v}.tgz"

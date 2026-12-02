@@ -1,0 +1,27 @@
+{
+  "name": "pngmori",
+  "version": "0.1.0",
+  "description": "Offline PNG compression CLI",
+  "license": "GPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TheShowMy/pngmori.git"
+  },
+  "bin": {
+    "pngmori": "bin/pngmori.js"
+  },
+  "files": [
+    "bin/",
+    "native/",
+    "source.tar.gz"
+  ],
+  "os": ["darwin", "linux", "win32"],
+  "cpu": ["x64", "arm64"],
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  }
+}

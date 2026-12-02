@@ -1,1 +1,4 @@
 /target/
+/native/
+/pngmori-*.tgz
+/source.tar.gz
