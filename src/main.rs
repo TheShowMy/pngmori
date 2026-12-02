@@ -24,7 +24,7 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
     let outcome =
         compress(&data).map_err(|err| format!("could not compress {}: {err}", input.display()))?;
     let (result, description) = match &outcome {
-        Outcome::Compressed(bytes) => (bytes.as_slice(), "compressed".to_owned()),
+        Outcome::Compressed(bytes, mode) => (bytes.as_slice(), (*mode).to_owned()),
         Outcome::Unchanged(reason) if args.in_place => {
             println!("Skipped {} ({reason})", input.display());
             return Ok(());

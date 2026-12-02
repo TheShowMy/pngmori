@@ -1,15 +1,14 @@
 use imagequant::RGBA;
 use png::{BitDepth, ColorType};
-use std::{error::Error, io::Cursor};
+use std::{collections::HashSet, error::Error, io::Cursor};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const MARKER_TYPE: &[u8; 4] = b"pmOR";
-const MARKER_PAYLOAD: &[u8] = b"pngmori\x01";
 const CHUNK_OVERHEAD: usize = 12;
+const MAX_PALETTE_COLORS: usize = 256;
 
 pub(crate) enum Outcome {
-    Compressed(Vec<u8>),
+    Compressed(Vec<u8>, &'static str),
     Unchanged(&'static str),
 }
 
@@ -63,26 +62,20 @@ fn soften_isolated_dots(source: &[RGBA], width: usize, palette: &[RGBA], indices
     }
 }
 
-fn inspect_chunks(mut chunks: &[u8]) -> Result<Option<&'static str>> {
+fn has_protected_metadata(mut chunks: &[u8]) -> Result<bool> {
     // Preserve metadata with rendering semantics we cannot reproduce in indexed color.
-    let mut skip_reason = None;
     loop {
         let header = chunks.get(..8).ok_or("truncated PNG chunk header")?;
         let len = u32::from_be_bytes(header[..4].try_into()?) as usize;
         let end = len
             .checked_add(CHUNK_OVERHEAD)
             .ok_or("invalid PNG chunk length")?;
-        let chunk = chunks.get(..end).ok_or("truncated PNG chunk")?;
+        let remaining = chunks.get(end..).ok_or("truncated PNG chunk")?;
         let kind = &header[4..];
         if kind == b"IEND" {
-            return Ok(skip_reason);
+            return Ok(false);
         }
-        if kind == MARKER_TYPE
-            && chunk[8..end - 4] == *MARKER_PAYLOAD
-            && chunk[end - 4..] == crc32fast::hash(&chunk[4..end - 4]).to_be_bytes()
-        {
-            skip_reason = Some("already compressed by pngmori");
-        } else if !matches!(
+        if !matches!(
             kind,
             b"IHDR"
                 | b"PLTE"
@@ -96,25 +89,10 @@ fn inspect_chunks(mut chunks: &[u8]) -> Result<Option<&'static str>> {
                 | b"iTXt"
                 | b"zTXt"
         ) {
-            skip_reason.get_or_insert("protected metadata");
+            return Ok(true);
         }
-        chunks = &chunks[end..];
+        chunks = remaining;
     }
-}
-
-fn add_marker(data: &mut Vec<u8>) {
-    // The encoder and optimizer both end the PNG with an empty IEND chunk.
-    let iend_offset = data.len() - CHUNK_OVERHEAD;
-    let mut iend = [0; CHUNK_OVERHEAD];
-    iend.copy_from_slice(&data[iend_offset..]);
-    data.truncate(iend_offset);
-    data.extend_from_slice(&(MARKER_PAYLOAD.len() as u32).to_be_bytes());
-    let crc_start = data.len();
-    data.extend_from_slice(MARKER_TYPE);
-    data.extend_from_slice(MARKER_PAYLOAD);
-    let crc = crc32fast::hash(&data[crc_start..]);
-    data.extend_from_slice(&crc.to_be_bytes());
-    data.extend_from_slice(&iend);
 }
 
 pub(crate) fn compress(data: &[u8]) -> Result<Outcome> {
@@ -125,16 +103,34 @@ pub(crate) fn compress(data: &[u8]) -> Result<Outcome> {
     if info.animation_control.is_some() || info.bit_depth == BitDepth::Sixteen {
         return Ok(Outcome::Unchanged("animation or 16-bit"));
     }
-    if let Some(reason) = inspect_chunks(&data[8..])? {
-        return Ok(Outcome::Unchanged(reason));
+    if has_protected_metadata(&data[8..])? {
+        return Ok(Outcome::Unchanged("protected metadata"));
     }
     let (srgb, gamma, chroma, dims) =
         (info.srgb, info.gama_chunk, info.chrm_chunk, info.pixel_dims);
     let mut raw = vec![0; reader.output_buffer_size().ok_or("image too large")?];
     let frame = reader.next_frame(&mut raw)?;
     reader.finish()?;
-    let pixels: Vec<_> = raw[..frame.buffer_size()]
-        .chunks_exact(frame.color_type.samples())
+    let samples = raw[..frame.buffer_size()].chunks_exact(frame.color_type.samples());
+    let size_limit = data.len() - data.len().div_ceil(10);
+    let options = oxipng::Options {
+        optimize_alpha: false,
+        ..oxipng::Options::from_preset(4)
+    };
+    // EXPAND resolves palettes and transparency, so each distinct sample is a distinct color.
+    let mut colors = HashSet::with_capacity(MAX_PALETTE_COLORS);
+    if samples.clone().all(|pixel| {
+        colors.insert(pixel);
+        colors.len() <= MAX_PALETTE_COLORS
+    }) {
+        let optimized = oxipng::optimize_from_memory(data, &options)?;
+        return Ok(if optimized.len() <= size_limit {
+            Outcome::Compressed(optimized, "lossless")
+        } else {
+            Outcome::Unchanged("lossless savings below 10%")
+        });
+    }
+    let pixels: Vec<_> = samples
         .map(|p| match p {
             [r, g, b, a] => RGBA::new(*r, *g, *b, *a),
             [r, g, b] => RGBA::new(*r, *g, *b, 255),
@@ -191,17 +187,12 @@ pub(crate) fn compress(data: &[u8]) -> Result<Outcome> {
     writer.write_image_data(&indices)?;
     writer.finish()?;
     // A minor size win is rarely worth a lossy rewrite of an already efficient PNG.
-    let size_limit = data.len() - data.len().div_ceil(10);
     if encoded.len() > size_limit {
         return Ok(Outcome::Unchanged("savings below 10%"));
     }
-    let optimized = oxipng::optimize_from_memory(&encoded, &oxipng::Options::from_preset(4))?;
+    let optimized = oxipng::optimize_from_memory(&encoded, &options)?;
     if optimized.len() < encoded.len() {
         encoded = optimized;
     }
-    if encoded.len() + CHUNK_OVERHEAD + MARKER_PAYLOAD.len() > size_limit {
-        return Ok(Outcome::Unchanged("savings below 10%"));
-    }
-    add_marker(&mut encoded);
-    Ok(Outcome::Compressed(encoded))
+    Ok(Outcome::Compressed(encoded, "quantized"))
 }

@@ -24,24 +24,34 @@ fn succeeds(output: Output) -> String {
 }
 
 fn fixture(path: &Path, color: png::ColorType) -> Vec<u8> {
+    if color == png::ColorType::Indexed {
+        write_fixture(path, color, &[0; 64 * 48], Some(&[50, 100, 150]))
+    } else {
+        write_fixture(path, color, &[50, 100, 150].repeat(64 * 48), None)
+    }
+}
+
+fn write_fixture(
+    path: &Path,
+    color: png::ColorType,
+    pixels: &[u8],
+    palette: Option<&[u8]>,
+) -> Vec<u8> {
     let mut image = Vec::new();
     let mut encoder = png::Encoder::new(&mut image, 64, 48);
     encoder.set_compression(png::Compression::NoCompression);
     encoder.set_color(color);
-    let pixel = if color == png::ColorType::Indexed {
-        encoder.set_palette(&[50, 100, 150][..]);
-        &[0_u8][..]
-    } else {
-        &[50, 100, 150][..]
-    };
+    if let Some(palette) = palette {
+        encoder.set_palette(palette);
+    }
     let mut writer = encoder.write_header().unwrap();
-    writer.write_image_data(&pixel.repeat(64 * 48)).unwrap();
+    writer.write_image_data(pixels).unwrap();
     writer.finish().unwrap();
     fs::write(path, &image).unwrap();
     image
 }
 
-fn decode(data: &[u8]) -> Vec<u8> {
+fn decode(data: &[u8]) -> Vec<[u8; 4]> {
     let mut decoder = png::Decoder::new(Cursor::new(data));
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder.read_info().unwrap();
@@ -49,8 +59,16 @@ fn decode(data: &[u8]) -> Vec<u8> {
     let frame = reader.next_frame(&mut pixels).unwrap();
     assert_eq!((frame.width, frame.height), (64, 48));
     reader.finish().unwrap();
-    pixels.truncate(frame.buffer_size());
-    pixels
+    pixels[..frame.buffer_size()]
+        .chunks_exact(frame.color_type.samples())
+        .map(|pixel| match pixel {
+            [r, g, b, a] => [*r, *g, *b, *a],
+            [r, g, b] => [*r, *g, *b, 255],
+            [g, a] => [*g, *g, *g, *a],
+            [g] => [*g, *g, *g, 255],
+            _ => panic!("expected expanded PNG pixels"),
+        })
+        .collect()
 }
 
 #[test]
@@ -122,33 +140,74 @@ fn keeps_existing_outputs() {
 }
 
 #[test]
-fn compresses_unmarked_indexed_png_then_copies_marked_output() {
+fn losslessly_compresses_an_indexed_png() {
     let dir = tempfile::tempdir().unwrap();
     let original = fixture(&dir.path().join("indexed.png"), png::ColorType::Indexed);
-    succeeds(cli(dir.path(), &["indexed.png", "first.png"]));
+    let report = succeeds(cli(dir.path(), &["indexed.png", "first.png"]));
+    assert!(report.contains("saved, lossless"));
     let first = fs::read(dir.path().join("first.png")).unwrap();
     assert!(first.len() <= original.len() - original.len().div_ceil(10));
     assert_eq!(decode(&first), decode(&original));
+}
 
-    let marker = &first[first.len() - 32..first.len() - 12];
-    assert_eq!(&marker[..4], &8_u32.to_be_bytes());
-    assert_eq!(&marker[4..16], b"pmORpngmori\x01");
-    assert_eq!(
-        &marker[16..],
-        &crc32fast::hash(&marker[4..16]).to_be_bytes()
+#[test]
+fn preserves_all_256_rgba_colors_even_in_fully_transparent_pixels() {
+    let dir = tempfile::tempdir().unwrap();
+    let colors: Vec<_> = (0..=255_u8)
+        .flat_map(|alpha| {
+            if alpha == 1 {
+                [13, 101, 150, 0]
+            } else {
+                [50, 100, 150, alpha]
+            }
+        })
+        .collect();
+    let original = write_fixture(
+        &dir.path().join("rgba.png"),
+        png::ColorType::Rgba,
+        &colors.repeat(12),
+        None,
     );
+    let report = succeeds(cli(dir.path(), &["rgba.png", "output.png"]));
+    assert!(report.contains("saved, lossless"));
+    let compressed = fs::read(dir.path().join("output.png")).unwrap();
+    assert!(compressed.len() <= original.len() - original.len().div_ceil(10));
+    assert_eq!(decode(&compressed), decode(&original));
+}
+
+#[test]
+fn quantizes_a_high_color_image_once_and_preserves_its_pixels_on_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let pixels: Vec<_> = (0..64 * 48)
+        .flat_map(|pixel| {
+            [
+                140 + (pixel % 18) as u8,
+                140 + (pixel / 18 % 16) as u8,
+                164 + (pixel / 288) as u8,
+            ]
+        })
+        .collect();
+    let original = write_fixture(
+        &dir.path().join("input.png"),
+        png::ColorType::Rgb,
+        &pixels,
+        None,
+    );
+    let report = succeeds(cli(dir.path(), &["input.png", "first.png"]));
+    assert!(report.contains("saved, quantized"));
+    let first = fs::read(dir.path().join("first.png")).unwrap();
+    assert!(first.len() <= original.len() - original.len().div_ceil(10));
+    let first_pixels = decode(&first);
+    assert_ne!(first_pixels, decode(&original));
+    assert!(!first.windows(4).any(|chunk| chunk == b"pmOR"));
 
     let report = succeeds(cli(dir.path(), &["first.png", "second.png"]));
-    assert!(report.contains("already compressed by pngmori"));
-    assert_eq!(fs::read(dir.path().join("second.png")).unwrap(), first);
-
-    let mut bad_marker = first;
-    let marker_crc_end = bad_marker.len() - 13;
-    bad_marker[marker_crc_end] ^= 1;
-    fs::write(dir.path().join("bad-marker.png"), &bad_marker).unwrap();
-    let report = succeeds(cli(dir.path(), &["bad-marker.png", "copy.png"]));
-    assert!(report.contains("protected metadata"));
-    assert_eq!(fs::read(dir.path().join("copy.png")).unwrap(), bad_marker);
+    assert!(report.contains("lossless"));
+    let second = fs::read(dir.path().join("second.png")).unwrap();
+    assert_eq!(decode(&second), first_pixels);
+    if report.contains("lossless savings below 10%") {
+        assert_eq!(second, first);
+    }
 }
 
 #[test]
@@ -176,7 +235,7 @@ fn overwrites_once_and_preserves_permissions() {
         .unwrap();
     let modified = fs::metadata(&input).unwrap().modified().unwrap();
     let report = succeeds(cli(dir.path(), &["input.png", "--in-place"]));
-    assert!(report.contains("already compressed by pngmori"));
+    assert!(report.contains("lossless savings below 10%"));
     assert_eq!(fs::metadata(&input).unwrap().modified().unwrap(), modified);
     assert_eq!(fs::read(&input).unwrap(), first);
 }
