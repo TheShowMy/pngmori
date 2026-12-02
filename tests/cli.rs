@@ -1,0 +1,215 @@
+use std::{
+    fs,
+    io::Cursor,
+    path::Path,
+    process::{Command, Output},
+    time::{Duration, UNIX_EPOCH},
+};
+
+fn cli(directory: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_pngmori"))
+        .current_dir(directory)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn succeeds(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn fixture(path: &Path, color: png::ColorType) -> Vec<u8> {
+    let mut image = Vec::new();
+    let mut encoder = png::Encoder::new(&mut image, 64, 48);
+    encoder.set_compression(png::Compression::NoCompression);
+    encoder.set_color(color);
+    let pixel = if color == png::ColorType::Indexed {
+        encoder.set_palette(&[50, 100, 150][..]);
+        &[0_u8][..]
+    } else {
+        &[50, 100, 150][..]
+    };
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&pixel.repeat(64 * 48)).unwrap();
+    writer.finish().unwrap();
+    fs::write(path, &image).unwrap();
+    image
+}
+
+fn decode(data: &[u8]) -> Vec<u8> {
+    let mut decoder = png::Decoder::new(Cursor::new(data));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let frame = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((frame.width, frame.height), (64, 48));
+    reader.finish().unwrap();
+    pixels.truncate(frame.buffer_size());
+    pixels
+}
+
+#[test]
+fn documents_help_and_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let help = succeeds(cli(dir.path(), &["--help"]));
+    for option in ["<INPUT>", "[OUTPUT]", "--in-place", "--output", "--version"] {
+        assert!(help.contains(option), "missing {option} in {help}");
+    }
+    let version = succeeds(cli(dir.path(), &["--version"]));
+    assert_eq!(
+        version.trim(),
+        concat!("pngmori ", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(cli(dir.path(), &[]).status.code(), Some(2));
+}
+
+#[test]
+fn accepts_default_positional_and_named_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("image name.png");
+    let original = fixture(&input, png::ColorType::Rgb);
+    for (args, output) in [
+        (&["image name.png"][..], "image name.min.png"),
+        (&["image name.png", "positional.png"][..], "positional.png"),
+        (&["image name.png", "-o", "short.png"][..], "short.png"),
+        (&["--output", "long.png", "image name.png"][..], "long.png"),
+    ] {
+        succeeds(cli(dir.path(), args));
+        let compressed = fs::read(dir.path().join(output)).unwrap();
+        assert!(compressed.len() <= original.len() - original.len().div_ceil(10));
+        assert_eq!(decode(&compressed), decode(&original));
+    }
+    assert_eq!(fs::read(input).unwrap(), original);
+}
+
+#[test]
+fn rejects_conflicting_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["-i", "input.png", "legacy.png"][..],
+        &["input.png", "--in-place", "-o", "named.png"][..],
+        &["input.png", "legacy.png", "--output", "named.png"][..],
+    ] {
+        let output = cli(dir.path(), args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+    }
+}
+
+#[test]
+fn keeps_existing_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.png");
+    let original = fixture(&input, png::ColorType::Rgb);
+    let output = dir.path().join("input.min.png");
+    fs::write(&output, b"existing output").unwrap();
+    for args in [
+        &["input.png"][..],
+        &["input.png", "input.png"][..],
+        &["input.png", "-o", "input.min.png"][..],
+    ] {
+        let result = cli(dir.path(), args);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("output already exists"));
+    }
+    assert_eq!(fs::read(input).unwrap(), original);
+    assert_eq!(fs::read(output).unwrap(), b"existing output");
+}
+
+#[test]
+fn compresses_unmarked_indexed_png_then_copies_marked_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = fixture(&dir.path().join("indexed.png"), png::ColorType::Indexed);
+    succeeds(cli(dir.path(), &["indexed.png", "first.png"]));
+    let first = fs::read(dir.path().join("first.png")).unwrap();
+    assert!(first.len() <= original.len() - original.len().div_ceil(10));
+    assert_eq!(decode(&first), decode(&original));
+
+    let marker = &first[first.len() - 32..first.len() - 12];
+    assert_eq!(&marker[..4], &8_u32.to_be_bytes());
+    assert_eq!(&marker[4..16], b"pmORpngmori\x01");
+    assert_eq!(
+        &marker[16..],
+        &crc32fast::hash(&marker[4..16]).to_be_bytes()
+    );
+
+    let report = succeeds(cli(dir.path(), &["first.png", "second.png"]));
+    assert!(report.contains("already compressed by pngmori"));
+    assert_eq!(fs::read(dir.path().join("second.png")).unwrap(), first);
+
+    let mut bad_marker = first;
+    let marker_crc_end = bad_marker.len() - 13;
+    bad_marker[marker_crc_end] ^= 1;
+    fs::write(dir.path().join("bad-marker.png"), &bad_marker).unwrap();
+    let report = succeeds(cli(dir.path(), &["bad-marker.png", "copy.png"]));
+    assert!(report.contains("protected metadata"));
+    assert_eq!(fs::read(dir.path().join("copy.png")).unwrap(), bad_marker);
+}
+
+#[test]
+fn overwrites_once_and_preserves_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.png");
+    let original = fixture(&input, png::ColorType::Rgb);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&input, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    let permissions = fs::metadata(&input).unwrap().permissions();
+    succeeds(cli(dir.path(), &["-i", "input.png"]));
+    let first = fs::read(&input).unwrap();
+    assert!(first.len() < original.len());
+    assert_eq!(fs::metadata(&input).unwrap().permissions(), permissions);
+    assert!(!dir.path().join("input.min.png").exists());
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&input)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+        .unwrap();
+    let modified = fs::metadata(&input).unwrap().modified().unwrap();
+    let report = succeeds(cli(dir.path(), &["input.png", "--in-place"]));
+    assert!(report.contains("already compressed by pngmori"));
+    assert_eq!(fs::metadata(&input).unwrap().modified().unwrap(), modified);
+    assert_eq!(fs::read(&input).unwrap(), first);
+}
+
+#[test]
+fn in_place_preserves_truncated_input_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("broken.png");
+    let mut truncated = fixture(&input, png::ColorType::Rgb);
+    truncated.truncate(truncated.len() - 4);
+    fs::write(&input, &truncated).unwrap();
+
+    let result = cli(dir.path(), &["--in-place", "broken.png"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("broken.png"));
+    assert_eq!(fs::read(input).unwrap(), truncated);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn in_place_rejects_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.png");
+    let original = fixture(&input, png::ColorType::Rgb);
+    let link = dir.path().join("link.png");
+    symlink("input.png", &link).unwrap();
+
+    let result = cli(dir.path(), &["-i", "link.png"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("symlink"));
+    assert_eq!(fs::read_link(link).unwrap(), Path::new("input.png"));
+    assert_eq!(fs::read(input).unwrap(), original);
+}

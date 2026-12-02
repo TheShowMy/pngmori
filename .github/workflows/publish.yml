@@ -59,7 +59,7 @@ jobs:
       - name: Link the Windows C runtime statically
         if: runner.os == 'Windows'
         run: echo 'RUSTFLAGS=-C target-feature=+crt-static' >> "$GITHUB_ENV"
-      - name: Build and run the CLI
+      - name: Build and test the CLI
         env:
           TARGET: ${{ matrix.target }}
           PLATFORM: ${{ matrix.platform }}
@@ -67,6 +67,7 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target "$TARGET"
           cargo +"$RUST_TOOLCHAIN" build --locked --release --target "$TARGET"
+          cargo +"$RUST_TOOLCHAIN" test --locked --release --target "$TARGET"
           mkdir -p "native/$PLATFORM"
           cp "target/$TARGET/release/$EXECUTABLE" "native/$PLATFORM/$EXECUTABLE"
           node bin/pngmori.js --help

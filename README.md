@@ -26,9 +26,17 @@ Windows 构建产物为 `target/release/pngmori.exe`。要将命令安装到 Car
 ```sh
 pngmori input.png
 pngmori input.png output.png
+pngmori input.png -o output.png
+pngmori --in-place input.png
+pngmori --help
+pngmori --version
 ```
 
-省略输出路径时，程序会在原图旁生成 `input.min.png`。若目标文件已存在，程序会退出并提示选择新路径。
+省略输出路径时，程序会在原图旁生成 `input.min.png`。使用 `-o` 或第二个位置参数可以指定新的输出文件，已有文件会被保留。
+
+`-i` 或 `--in-place` 会在压缩至少节省 10% 时直接替换原图。这个模式只能用于普通文件路径，并且需要单独使用。跳过压缩时，原图和修改时间都会保留。
+
+实际压缩的新输出带有 PNG 内部标记。再次处理带标记的图片时，另存会逐字节复制，原地模式会跳过。旧版输出和经其他工具移除标记的图片仍按原规则处理。
 
 ## 发布
 
