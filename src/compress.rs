@@ -130,6 +130,10 @@ pub(crate) fn compress(data: &[u8]) -> Result<Outcome> {
             Outcome::Unchanged("lossless savings below 10%")
         });
     }
+    let transparent_black = RGBA::new(0, 0, 0, 0);
+    let mut has_transparent = false;
+    let mut all_transparent_black = true;
+    let mut within_alpha = true;
     let pixels: Vec<_> = samples
         .map(|p| match p {
             [r, g, b, a] => RGBA::new(*r, *g, *b, *a),
@@ -138,7 +142,15 @@ pub(crate) fn compress(data: &[u8]) -> Result<Outcome> {
             [g] => RGBA::new(*g, *g, *g, 255),
             _ => unreachable!(),
         })
+        .inspect(|p| {
+            if p.a == 0 {
+                has_transparent = true;
+                all_transparent_black &= *p == transparent_black;
+            }
+            within_alpha &= p.r.max(p.g).max(p.b) <= p.a;
+        })
         .collect();
+    let protect_black = has_transparent && all_transparent_black;
     let mut attr = imagequant::new();
     attr.set_speed(1)?;
     attr.set_quality(60, 99)?;
@@ -148,6 +160,9 @@ pub(crate) fn compress(data: &[u8]) -> Result<Outcome> {
         frame.height as usize,
         gamma.map_or(0., |g| f64::from(g.into_value())),
     )?;
+    if protect_black {
+        image.add_fixed_color(transparent_black)?;
+    }
     let mut quant = match attr.quantize(&mut image) {
         Err(imagequant::Error::QualityTooLow) => {
             return Ok(Outcome::Unchanged("quality floor"));
@@ -155,7 +170,27 @@ pub(crate) fn compress(data: &[u8]) -> Result<Outcome> {
         other => other?,
     };
     quant.set_dithering_level(0.44)?;
-    let (palette, mut indices) = quant.remapped(&mut image)?;
+    let (mut palette, mut indices) = quant.remapped(&mut image)?;
+    // imagequant may assign nonzero RGB to transparent entries and dither away rare zeros.
+    for p in &mut palette {
+        if protect_black && p.a == 0 {
+            *p = transparent_black;
+        } else if within_alpha {
+            p.r = p.r.min(p.a);
+            p.g = p.g.min(p.a);
+            p.b = p.b.min(p.a);
+        }
+    }
+    if protect_black {
+        let Some(black_index) = palette.iter().position(|p| p.a == 0) else {
+            return Ok(Outcome::Unchanged("no transparent palette entry"));
+        };
+        for (p, index) in pixels.iter().zip(&mut indices) {
+            if p.a == 0 {
+                *index = black_index as u8;
+            }
+        }
+    }
     soften_isolated_dots(&pixels, frame.width as usize, &palette, &mut indices);
     let mut encoded = Vec::new();
     let mut enc = png::Encoder::new(&mut encoded, frame.width, frame.height);

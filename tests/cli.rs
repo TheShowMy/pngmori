@@ -175,6 +175,67 @@ fn preserves_all_256_rgba_colors_even_in_fully_transparent_pixels() {
     assert_eq!(decode(&compressed), decode(&original));
 }
 
+fn quantize_rgba(dir: &Path, pixel: impl Fn(usize) -> [u8; 4]) -> Vec<[u8; 4]> {
+    let pixels: Vec<_> = (0..64 * 48).flat_map(pixel).collect();
+    write_fixture(&dir.join("input.png"), png::ColorType::Rgba, &pixels, None);
+    let report = succeeds(cli(dir, &["input.png", "output.png"]));
+    assert!(report.contains("saved, quantized"));
+    decode(&fs::read(dir.join("output.png")).unwrap())
+}
+
+#[test]
+fn preserves_transparent_black_without_clamping_straight_alpha() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = quantize_rgba(dir.path(), |i| {
+        if i < 768 {
+            [0; 4]
+        } else {
+            [180 + (i % 18) as u8, 140 + (i / 18 % 16) as u8, 164, 96]
+        }
+    });
+    assert!(first[..768].iter().all(|p| *p == [0; 4]));
+    assert!(first[768..].iter().all(|p| p[0] > p[3]));
+
+    let report = succeeds(cli(dir.path(), &["--in-place", "input.png"]));
+    assert!(report.contains("saved, quantized"));
+    let in_place = decode(&fs::read(dir.path().join("input.png")).unwrap());
+    assert!(in_place[..768].iter().all(|p| *p == [0; 4]));
+    assert!(in_place[768..].iter().all(|p| p[0] > p[3]));
+
+    let report = succeeds(cli(dir.path(), &["--in-place", "output.png"]));
+    assert!(report.contains("lossless"));
+    assert_eq!(
+        decode(&fs::read(dir.path().join("output.png")).unwrap()),
+        first
+    );
+}
+
+#[test]
+fn preserves_a_single_transparent_pixel_among_near_transparent_colors() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = quantize_rgba(dir.path(), |i| {
+        let a = (i % 255 + 1) as u8;
+        if i == 0 {
+            [0; 4]
+        } else {
+            [a, (i / 255) as u8 % a, a, a]
+        }
+    });
+    assert_eq!(result[0], [0; 4]);
+}
+
+#[test]
+fn keeps_premultiplied_channels_within_alpha_after_quantization() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = quantize_rgba(dir.path(), |i| {
+        let a = i * 79 % 64 + 1;
+        [a as u8, (i / 17 % a) as u8, (i / 29 % a) as u8, a as u8]
+    });
+    for [r, g, b, a] in result {
+        assert!(r.max(g).max(b) <= a, "RGBA = {r}, {g}, {b}, {a}");
+    }
+}
+
 #[test]
 fn quantizes_a_high_color_image_once_and_preserves_its_pixels_on_repeat() {
     let dir = tempfile::tempdir().unwrap();
