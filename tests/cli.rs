@@ -179,8 +179,152 @@ fn quantize_rgba(dir: &Path, pixel: impl Fn(usize) -> [u8; 4]) -> Vec<[u8; 4]> {
     let pixels: Vec<_> = (0..64 * 48).flat_map(pixel).collect();
     write_fixture(&dir.join("input.png"), png::ColorType::Rgba, &pixels, None);
     let report = succeeds(cli(dir, &["input.png", "output.png"]));
-    assert!(report.contains("saved, quantized"));
+    assert!(report.contains("saved, quantized"), "{report}");
     decode(&fs::read(dir.join("output.png")).unwrap())
+}
+
+fn check_gradient(pixel: impl Fn(u8, u8) -> [u8; 4]) {
+    let dir = tempfile::tempdir().unwrap();
+    let pixels: Vec<_> = (0..64 * 48)
+        .flat_map(|i| pixel((i % 64) as u8, (i / 64) as u8))
+        .collect();
+    let input = dir.path().join("gradient.png");
+    let original = write_fixture(&input, png::ColorType::Rgba, &pixels, None);
+    let report = succeeds(cli(dir.path(), &["--in-place", "gradient.png"]));
+    assert!(report.contains("saved, lossless"), "{report}");
+    let compressed = fs::read(&input).unwrap();
+    assert!(compressed.len() <= original.len() - original.len().div_ceil(10));
+    assert_eq!(decode(&compressed), decode(&original));
+
+    let report = succeeds(cli(dir.path(), &["gradient.png", "again.png"]));
+    assert!(report.contains("lossless savings below 10%"), "{report}");
+    assert_eq!(fs::read(dir.path().join("again.png")).unwrap(), compressed);
+}
+
+#[test]
+fn protects_a_radial_glow() {
+    check_gradient(|x, y| {
+        let radius = (f32::from(x) - 32.25).hypot(f32::from(y) - 24.25);
+        [255, 90 + x * 2, 35 + y * 4, (255. - 7.5 * radius) as u8]
+    });
+}
+
+#[test]
+fn protects_a_linear_alpha_gradient() {
+    check_gradient(|x, y| [100 + x * 2, 50 + x, 180, x + y * 4]);
+}
+
+#[test]
+fn protects_a_gradient_in_a_multicolor_atlas() {
+    check_gradient(|x, y| match x {
+        0..=23 => [255, 190, 60, x + y * 4],
+        24..=27 => [0; 4],
+        _ => [x * 3, y * 4, 160, 255],
+    });
+}
+
+#[test]
+fn protects_a_faint_beam_between_opaque_sprites() {
+    check_gradient(|x, y| match y {
+        18..=29 => [255, 140, 35, x + 1],
+        _ => [x * 4, y * 4, 160, 255],
+    });
+}
+
+#[test]
+fn protects_a_premultiplied_gradient() {
+    check_gradient(|x, y| {
+        let a = x * 3 + y;
+        [a, a.min(y * 5), a / 4, a]
+    });
+}
+
+fn noise(i: usize) -> [u8; 4] {
+    let seed = (i as u32).wrapping_mul(0x9e3779b9);
+    (seed ^ (seed >> 16)).wrapping_mul(0x85ebca6b).to_le_bytes()
+}
+
+#[test]
+fn still_quantizes_an_atlas_when_the_gradient_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let result = quantize_rgba(dir.path(), |i| {
+        let (x, y) = ((i % 64) as u8, (i / 64) as u8);
+        match x {
+            0..=23 => [255, 190, 60, y * 5],
+            24..=27 => [0; 4],
+            // Textured sprites make indexed color smaller than a filtered RGBA ramp.
+            _ => {
+                let [r, g, b, _] = noise(i);
+                [120 + r % 20, 100 + g % 20, 150 + b % 20, 255]
+            }
+        }
+    });
+    for (y, row) in result.chunks_exact(64).enumerate() {
+        for &[r, _, _, a] in &row[..24] {
+            let red_on_black = (u16::from(r) * u16::from(a) + 127) / 255;
+            assert!(red_on_black.abs_diff(y as u16 * 5) <= 4);
+        }
+    }
+}
+
+#[test]
+fn reduces_precision_with_bounded_error_and_no_second_lossy_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.png");
+    let pixels: Vec<_> = (0..64 * 48)
+        .flat_map(|i| {
+            let (x, y) = ((i % 64) as u8, (i / 64) as u8);
+            if x < 2 {
+                [0; 4]
+            } else {
+                let [r, g, b, a] = noise(i).map(|v| v % 2);
+                [x * 4 + r, y * 5 + g, 144 + b, x + y * 4 + a]
+            }
+        })
+        .collect();
+    let original = write_fixture(&input, png::ColorType::Rgba, &pixels, None);
+    let report = succeeds(cli(dir.path(), &["-i", "input.png"]));
+    assert!(report.contains("saved, reduced precision"), "{report}");
+    let first = fs::read(&input).unwrap();
+    assert!(first.len() <= original.len() - original.len().div_ceil(10));
+    for (p, q) in decode(&original).iter().zip(decode(&first)) {
+        if p[3] == 0 {
+            assert_eq!(q, [0; 4]);
+        }
+        assert!(q[3].abs_diff(p[3]) <= 2);
+        for k in 0..3 {
+            let black = |c: &[u8; 4]| (u16::from(c[k]) * u16::from(c[3]) + 127) / 255;
+            let white = |c: &[u8; 4]| black(c) + 255 - u16::from(c[3]);
+            assert!(black(p).abs_diff(black(&q)) <= 4);
+            assert!(white(p).abs_diff(white(&q)) <= 4);
+        }
+    }
+    succeeds(cli(dir.path(), &["-i", "input.png"]));
+    assert_eq!(fs::read(input).unwrap(), first);
+}
+
+#[test]
+fn does_not_merge_disconnected_low_contrast_regions() {
+    let dir = tempfile::tempdir().unwrap();
+    quantize_rgba(dir.path(), |i| {
+        let (x, y) = ((i % 64) as u8, (i / 64) as u8);
+        // Each band has eight levels, with a sharp jump between bands.
+        [x * 4, y * 5, 100, (x / 8) * 32 + y % 8 + 1]
+    });
+}
+
+#[test]
+fn still_quantizes_an_antialiased_edge() {
+    let dir = tempfile::tempdir().unwrap();
+    quantize_rgba(dir.path(), |i| {
+        let (x, y) = ((i % 64) as u8, (i / 64) as u8);
+        let alpha = match x {
+            0..=15 => 0,
+            16 => y * 5,
+            _ => 255,
+        };
+        [140 + x, 120 + y, 164, alpha]
+    });
 }
 
 #[test]
